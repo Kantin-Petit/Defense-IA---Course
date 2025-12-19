@@ -1,5 +1,6 @@
 import gradio as gr
-from openai import OpenAI
+# from openai import OpenAI
+import ollama
 import matplotlib.pyplot as plt
 import yfinance as yf
 import pandas as pd
@@ -14,10 +15,28 @@ import yaml
 import re
 from mplfinance.original_flavor import candlestick_ohlc
 import matplotlib.dates as mpdates
+from matplotlib.figure import Figure
+
+# Load configuration globally
+try:
+    with open('auth.yaml', 'r') as f:
+        config = yaml.safe_load(f)
+    API_KEY = config['ollama']['access_key']
+    MODEL = config['ollama']['model']
+    HOST = config['ollama'].get('host', 'https://ollama.com') # Fallback if missing
+except Exception as e:
+    print(f"Error loading auth.yaml: {e}")
+    API_KEY = ""
+    MODEL = ""
+    HOST = "https://ollama.com"
 
 class TickerExtractor:
-    def __init__(self, api_key):
-        self.client = OpenAI(api_key=api_key)
+    def __init__(self, api_key, model, host):
+        self.client = ollama.Client(
+            host=host,
+            headers={'Authorization': 'Bearer ' + api_key}
+        )
+        self.model = model
 
     def extract_from_text(self, text):
         """Extract ticker from text using regex patterns"""
@@ -41,7 +60,7 @@ class TickerExtractor:
         return None
 
     def get_ticker_from_ai(self, text):
-        """Use OpenAI to identify potential stock ticker from text"""
+        """Use Ollama to identify potential stock ticker from text"""
         prompt = f"""Extract the stock ticker symbol from this text. If multiple tickers are mentioned, 
         return the most relevant one. If no clear ticker is found, suggest the most likely company's ticker 
         being discussed. Return ONLY the ticker symbol, nothing else.
@@ -49,16 +68,15 @@ class TickerExtractor:
         Text: {text}"""
         
         try:
-            response = self.client.chat.completions.create(
-                model="gpt-4",
+            response = self.client.chat(
+                model=self.model,
                 messages=[
                     {"role": "system", "content": "You are a financial expert. Extract or suggest stock tickers from text."},
                     {"role": "user", "content": prompt}
-                ],
-                max_tokens=10
+                ]
             )
             
-            potential_ticker = response.choices[0].message.content.strip().upper()
+            potential_ticker = response["message"]["content"].strip().upper()
             
             try:
                 ticker = yf.Ticker(potential_ticker)
@@ -73,9 +91,13 @@ class TickerExtractor:
             return None
 
 class FinancialAgent:
-    def __init__(self, api_key):
-        self.client = OpenAI(api_key=api_key)
-        self.ticker_extractor = TickerExtractor(api_key)
+    def __init__(self, api_key, model, host):
+        self.client = ollama.Client(
+            host=host,
+            headers={'Authorization': 'Bearer ' + api_key}
+        )
+        self.model = model
+        self.ticker_extractor = TickerExtractor(api_key, model, host)
         self.context = """You are a sophisticated financial expert assistant. Analyze the provided metrics and generate insights about:
         1. Current market position based on technical indicators
         2. Volume analysis and its implications
@@ -239,7 +261,7 @@ Risk Metrics:
         return insights
 
     def get_response(self, message, include_analysis=True):
-        """Get response from OpenAI with enhanced technical analysis"""
+        """Get response from Ollama with enhanced technical analysis"""
         if include_analysis and hasattr(self, 'df'):
             insights = self.generate_market_insights(self.df, self.selected_ticker)
             message += f"\n\n{insights}"
@@ -250,13 +272,12 @@ Risk Metrics:
             *self.conversation_history
         ]
         
-        response = self.client.chat.completions.create(
-            model="gpt-4",
-            messages=messages,
-            max_tokens=2000
+        response = self.client.chat(
+            model=self.model,
+            messages=messages
         )
         
-        assistant_message = response.choices[0].message.content
+        assistant_message = response['message']['content']
         self.conversation_history.append({"role": "assistant", "content": assistant_message})
         return assistant_message
 
@@ -272,8 +293,9 @@ class FinancialPlotter:
         # Add date numbers for plotting
         df['Date_num'] = mpdates.date2num(df.index)
 
-        # Create figure and axis
-        fig, ax = plt.subplots(figsize=(12, 6))
+        # Create figure and axis NOT using pyplot
+        fig = Figure(figsize=(12, 6))
+        ax = fig.add_subplot(111)
     
         # Plot candlesticks
         ohlc_data = df[['Date_num', 'Open', 'High', 'Low', 'Close']].values
@@ -291,17 +313,21 @@ class FinancialPlotter:
         # Format x-axis
         ax.xaxis.set_major_locator(mpdates.AutoDateLocator())
         ax.xaxis.set_major_formatter(mpdates.ConciseDateFormatter(mpdates.AutoDateLocator()))
-        plt.xticks(rotation=45)
+        # Rotate labels manually if needed, or rely on concise formatter
+        # fig.autofmt_xdate() # Optional if needed
     
         ax.legend(loc='best')
-        plt.tight_layout()
+        fig.tight_layout()
     
         return fig
     
     @staticmethod
     def create_technical_indicators_plot(df):
         """Create subplot with RSI and MACD"""
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), height_ratios=[1, 1])
+        # Use Figure instead of plt.subplots
+        fig = Figure(figsize=(12, 8))
+        ax1 = fig.add_subplot(211)
+        ax2 = fig.add_subplot(212)
         
         # Plot RSI
         ax1.plot(df.index, df['RSI'], color='purple', linewidth=1.5)
@@ -316,9 +342,12 @@ class FinancialPlotter:
         # Plot MACD
         ax2.plot(df.index, df['MACD'], color='blue', label='MACD', linewidth=1.5)
         ax2.plot(df.index, df['Signal'], color='orange', label='Signal', linewidth=1.5)
-        ax2.bar(df.index, df['MACD'] - df['Signal'], 
-                color=['g' if val >= 0 else 'r' for val in df['MACD'] - df['Signal']],
-                alpha=0.3)
+        
+        # Calculate histogram color manually
+        hist_values = df['MACD'] - df['Signal']
+        colors = ['g' if val >= 0 else 'r' for val in hist_values]
+        ax2.bar(df.index, hist_values, color=colors, alpha=0.3)
+
         ax2.set_title('MACD', fontsize=12)
         ax2.set_ylabel('Value')
         ax2.grid(True, linestyle='--', alpha=0.7)
@@ -328,7 +357,7 @@ class FinancialPlotter:
         for ax in [ax1, ax2]:
             ax.tick_params(axis='x', rotation=45)
         
-        plt.tight_layout()
+        fig.tight_layout()
         return fig
     
     @staticmethod
@@ -339,7 +368,8 @@ class FinancialPlotter:
         if df.index.tz:
             df.index = df.index.tz_localize(None)
             
-        fig, ax = plt.subplots(figsize=(12, 4))
+        fig = Figure(figsize=(12, 4))
+        ax = fig.add_subplot(111)
         
         # Plot volume bars with safe color assignment
         volume_colors = []
@@ -362,8 +392,8 @@ class FinancialPlotter:
         ax.legend(loc='upper left')
         
         # Format x-axis dates
-        plt.xticks(rotation=45)
-        plt.tight_layout()
+        ax.tick_params(axis='x', rotation=45)
+        fig.tight_layout()
         
         return fig
 
@@ -378,20 +408,23 @@ def process_request(message, ticker_input, period_input, history):
     if history is None:
         history = []
     
-    history.append([message, None])
+    history.append({"role": "user", "content": message})
     
     try:
         # Load API key
         with open('auth.yaml', 'r') as f:
             config = yaml.safe_load(f)
-        apikey = config['openai']['access_key']
+        apikey = config['ollama']['access_key']
     except Exception as e:
         history[-1][1] = f"Error loading API key: {str(e)}"
         return history, None, None, None  # Return all expected outputs
     
-    # Initialize OpenAI client
-    client = OpenAI(api_key=apikey)
-    
+    # Initialize Ollama client
+    client = ollama.Client(
+        host='https://ollama.com',
+        headers={'Authorization': 'Bearer ' + apikey}
+    )
+
     # Step 1: Check if ticker is explicitly provided in input field
     selected_ticker = None
     if ticker_input and ticker_input.strip():
@@ -437,7 +470,7 @@ def process_request(message, ticker_input, period_input, history):
     # If still no ticker found, try AI extraction
     if not selected_ticker:
         try:
-            extractor = TickerExtractor(apikey)
+            extractor = TickerExtractor(API_KEY, MODEL, HOST)
             selected_ticker = extractor.get_ticker_from_ai(message)
         except Exception as e:
             print(f"Error in AI ticker extraction: {str(e)}")
@@ -452,7 +485,7 @@ def process_request(message, ticker_input, period_input, history):
     
     # Process the request with the identified ticker
     try:
-        agent = FinancialAgent(api_key=apikey)
+        agent = FinancialAgent(api_key=API_KEY, model=MODEL, host=HOST)
         df = agent.get_stock_data(selected_ticker, period_input)
         
         if isinstance(df, pd.DataFrame):
@@ -471,12 +504,12 @@ def process_request(message, ticker_input, period_input, history):
                 include_analysis=True
             )
             
-            history[-1][1] = f"Using ticker: {selected_ticker}\n\n{response}"
+            history.append({"role": "assistant", "content": f"Using ticker: {selected_ticker}\n\n{response}"})
             return history, stock_plot, technical_plot, volume_analysis_plot
             
         else:
             error_msg = f"Error: Unable to fetch data for {selected_ticker}"
-            history[-1][1] = error_msg
+            history.append({"role": "assistant", "content": error_msg})
             return history, None, None, None
             
     except Exception as e:
@@ -491,7 +524,7 @@ with demo:
     
     with gr.Row():
         with gr.Column(scale=1):
-            chatbot = gr.Chatbot(height=600, value=[])
+            chatbot = gr.Chatbot(height=600, label="chat")
             with gr.Row():
                 ticker_input = gr.Textbox(label="Stock Ticker (optional, e.g., AAPL)", scale=1)
                 period_input = gr.Dropdown(
@@ -528,14 +561,18 @@ with demo:
 
 if __name__ == "__main__":
     # Load API key
-    OPENAI_CONFIG_FILE = 'auth.yaml'
+    CONFIG_FILE = 'auth.yaml'
     
-    with open(OPENAI_CONFIG_FILE, 'r') as f:
+    with open(CONFIG_FILE, 'r') as f:
         config = yaml.safe_load(f)
-    apikey = config['openai']['access_key']
+    apikey = config['ollama']['access_key']
+    model = config['ollama']['model']
     
-    # Initialize OpenAI client
-    client = OpenAI(api_key=apikey)
-    
+    # Initialize Ollama client
+    client = ollama.Client(
+        host='https://ollama.com',
+        headers={'Authorization': 'Bearer ' + apikey}
+    )
+
     # Launch the Gradio interface
     demo.launch()

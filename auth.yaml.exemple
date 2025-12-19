@@ -1,0 +1,4 @@
+ollama:
+  access_key: "338326dfded04893b97b3c22fd989208.fj0TSu9kOrlR7vdJW7eSJWl8"
+  model: "ministral-3:14b"
+  host: "https://ollama.com"
